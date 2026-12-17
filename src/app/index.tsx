@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Alert,
   SafeAreaView,
@@ -9,6 +9,7 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import { supabase } from "../lib/supabase";
 
 type Role = "customer" | "driver";
 type Tier = "Tier 1" | "Tier 2" | "Tier 3";
@@ -20,6 +21,13 @@ interface Product {
   category: string;
   prices: Record<Tier, number>;
   stock: number;
+}
+
+interface PriceTierRow {
+  id: string;
+  product_id: string;
+  min_qty: number;
+  tier_price: number;
 }
 
 interface Order {
@@ -39,6 +47,7 @@ interface DeliveryStop {
   status: "Assigned" | "Delivered";
   podUploaded: boolean;
   paymentLogged: string;
+  clientPaymentId?: string;
 }
 
 const CATALOG: Product[] = [
@@ -84,11 +93,124 @@ const CATALOG: Product[] = [
   },
 ];
 
+function createUuid(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function mapLiveProducts(rows: any[], tiers: PriceTierRow[]): Product[] {
+  return rows.map((row, index) => {
+    const base = Number(row.base_price ?? 1000);
+    const rowTiers = tiers
+      .filter((t) => t.product_id === row.id)
+      .sort((a, b) => Number(a.min_qty) - Number(b.min_qty));
+
+    const tier1 = rowTiers[0] ? Number(rowTiers[0].tier_price) : base;
+    const tier2 = rowTiers[1]
+      ? Number(rowTiers[1].tier_price)
+      : Math.round(base * 1.04);
+    const tier3 = rowTiers[2]
+      ? Number(rowTiers[2].tier_price)
+      : Math.round(base * 1.08);
+
+    return {
+      id: String(row.id ?? `LIVE-${index + 1}`),
+      name: String(row.name ?? `Wholesale Item #${index + 1}`),
+      unit: String(row.unit ?? "Carton"),
+      category: String(row.sku ?? "Wholesale"),
+      prices: {
+        "Tier 1": tier1,
+        "Tier 2": tier2,
+        "Tier 3": tier3,
+      },
+      stock: Number(row.stock_qty ?? 100),
+    };
+  });
+}
+
+async function handleSupabaseSignIn(email: string, password: string) {
+  try {
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: email.trim(),
+      password,
+    });
+
+    if (error) {
+      return { user: null, errorMessage: error.message };
+    }
+
+    return { user: data.user, errorMessage: null };
+  } catch (err: any) {
+    return {
+      user: null,
+      errorMessage: err?.message ?? "Unable to reach authentication service.",
+    };
+  }
+}
+
+async function loadWholesaleCatalog() {
+  try {
+    const { data: products, error: pErr } = await supabase
+      .from("products")
+      .select("id, sku, name, unit, base_price, stock_qty")
+      .order("name", { ascending: true });
+
+    const { data: tiers, error: tErr } = await supabase
+      .from("product_price_tiers")
+      .select("id, product_id, min_qty, tier_price")
+      .order("min_qty", { ascending: true });
+
+    if (pErr || tErr) {
+      console.warn("Catalog query notice:", (pErr || tErr)?.message);
+      return {
+        products: [] as Product[],
+        tiers: [] as PriceTierRow[],
+        isLive: false,
+      };
+    }
+
+    const tierRows = (tiers ?? []) as PriceTierRow[];
+    const mapped =
+      products && products.length > 0
+        ? mapLiveProducts(products, tierRows)
+        : [];
+
+    return {
+      products: mapped,
+      tiers: tierRows,
+      isLive: mapped.length > 0,
+    };
+  } catch (err) {
+    console.warn("Catalog fetch fallback:", err);
+    return {
+      products: [] as Product[],
+      tiers: [] as PriceTierRow[],
+      isLive: false,
+    };
+  }
+}
+
 export default function WholesaleApp() {
   const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [authMode, setAuthMode] = useState<"Supabase Live" | "Demo Preview">(
+    "Demo Preview",
+  );
+  const [isSigningIn, setIsSigningIn] = useState(false);
   const [role, setRole] = useState<Role>("customer");
   const [email, setEmail] = useState("store@freshmart.pk");
   const [password, setPassword] = useState("123456");
+
+  const [liveProducts, setLiveProducts] = useState<Product[]>([]);
+  const [isCatalogLive, setIsCatalogLive] = useState(false);
 
   const [tier, setTier] = useState<Tier>("Tier 1");
   const [search, setSearch] = useState("");
@@ -129,11 +251,51 @@ export default function WholesaleApp() {
     },
   ]);
 
-  const handleLogin = () => {
+  const activeCatalog =
+    isCatalogLive && liveProducts.length > 0 ? liveProducts : CATALOG;
+
+  useEffect(() => {
+    if (!isLoggedIn || authMode !== "Supabase Live") return;
+
+    loadWholesaleCatalog().then(({ products, tiers, isLive }) => {
+      console.log("Loaded products:", products);
+      console.log("Loaded tiers:", tiers);
+      if (isLive && products.length > 0) {
+        setLiveProducts(products);
+        setIsCatalogLive(true);
+      } else {
+        setIsCatalogLive(false);
+      }
+    });
+  }, [isLoggedIn, authMode]);
+
+  const handleLogin = async () => {
     if (!email.trim() || !password.trim()) {
       Alert.alert("Missing Info", "Please enter email and password.");
       return;
     }
+
+    setIsSigningIn(true);
+    const { user, errorMessage } = await handleSupabaseSignIn(email, password);
+    setIsSigningIn(false);
+
+    if (user) {
+      setAuthMode("Supabase Live");
+      setIsLoggedIn(true);
+      return;
+    }
+
+    setAuthMode("Demo Preview");
+    setIsCatalogLive(false);
+    setIsLoggedIn(true);
+    if (errorMessage) {
+      console.log("Demo preview fallback active:", errorMessage);
+    }
+  };
+
+  const enterDemoDirectly = () => {
+    setAuthMode("Demo Preview");
+    setIsCatalogLive(false);
     setIsLoggedIn(true);
   };
 
@@ -151,19 +313,19 @@ export default function WholesaleApp() {
 
   const cartEntries = Object.entries(cart);
   const cartTotal = cartEntries.reduce((sum, [id, qty]) => {
-    const product = CATALOG.find((p) => p.id === id);
+    const product = activeCatalog.find((p) => p.id === id);
     return sum + (product ? product.prices[tier] * qty : 0);
   }, 0);
 
-  const placeBulkOrder = () => {
+  const placeBulkOrder = async () => {
     if (cartEntries.length === 0) {
       Alert.alert("Empty Cart", "Add bulk items before placing an order.");
       return;
     }
     const summary = cartEntries
       .map(([id, qty]) => {
-        const p = CATALOG.find((item) => item.id === id);
-        return `${qty}x ${p?.name}`;
+        const p = activeCatalog.find((item) => item.id === id);
+        return `${qty}x ${p?.name ?? id}`;
       })
       .join(", ");
 
@@ -174,6 +336,21 @@ export default function WholesaleApp() {
       status: "Pending Verification",
       createdAt: "Just now",
     };
+
+    if (authMode === "Supabase Live" && isCatalogLive) {
+      try {
+        const { data: userData } = await supabase.auth.getUser();
+        if (userData?.user) {
+          await supabase.from("orders").insert({
+            created_by: userData.user.id,
+            status: "pending",
+            total_amount: cartTotal,
+          });
+        }
+      } catch (err) {
+        console.warn("Order sync skipped in demo:", err);
+      }
+    }
 
     setOrders([newOrder, ...orders]);
     setCart({});
@@ -193,13 +370,18 @@ export default function WholesaleApp() {
     );
   };
 
-  const logPayment = (stopId: string, method: string) => {
+  const logPayment = async (stopId: string, method: string) => {
+    const paymentUuid = createUuid();
     setStops((prev) =>
-      prev.map((s) => (s.id === stopId ? { ...s, paymentLogged: method } : s)),
+      prev.map((s) =>
+        s.id === stopId
+          ? { ...s, paymentLogged: method, clientPaymentId: paymentUuid }
+          : s,
+      ),
     );
   };
 
-  const completeDelivery = (stop: DeliveryStop) => {
+  const completeDelivery = async (stop: DeliveryStop) => {
     if (!stop.podUploaded) {
       Alert.alert(
         "POD Required",
@@ -207,6 +389,29 @@ export default function WholesaleApp() {
       );
       return;
     }
+
+    if (
+      authMode === "Supabase Live" &&
+      stop.paymentLogged !== "Not Collected"
+    ) {
+      try {
+        const methodCode =
+          stop.paymentLogged === "Cash Collected" ? "cash" : "cheque";
+        await supabase.rpc("sync_driver_payments", {
+          p_payments: [
+            {
+              client_payment_id: stop.clientPaymentId ?? createUuid(),
+              amount: stop.amountDue,
+              payment_method: methodCode,
+              notes: `${stop.storeName} (${stop.orderId})`,
+            },
+          ],
+        });
+      } catch (err) {
+        console.warn("Payment RPC skipped in demo:", err);
+      }
+    }
+
     setStops((prev) =>
       prev.map((s) => (s.id === stop.id ? { ...s, status: "Delivered" } : s)),
     );
@@ -284,9 +489,24 @@ export default function WholesaleApp() {
             secureTextEntry
           />
 
-          <TouchableOpacity style={styles.primaryBtn} onPress={handleLogin}>
+          <TouchableOpacity
+            style={styles.primaryBtn}
+            onPress={handleLogin}
+            disabled={isSigningIn}
+          >
             <Text style={styles.primaryBtnText}>
-              Sign In as {role === "customer" ? "Store Owner" : "Driver"}
+              {isSigningIn
+                ? "Signing In..."
+                : `Sign In as ${role === "customer" ? "Store Owner" : "Driver"}`}
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.demoLinkBtn}
+            onPress={enterDemoDirectly}
+          >
+            <Text style={styles.demoLinkText}>
+              Quick Demo Mode (Clean Preview)
             </Text>
           </TouchableOpacity>
         </View>
@@ -295,7 +515,7 @@ export default function WholesaleApp() {
   }
 
   if (role === "customer") {
-    const filteredProducts = CATALOG.filter((p) =>
+    const filteredProducts = activeCatalog.filter((p) =>
       p.name.toLowerCase().includes(search.toLowerCase()),
     );
 
@@ -303,10 +523,12 @@ export default function WholesaleApp() {
       <SafeAreaView style={styles.appContainer}>
         <ScrollView contentContainerStyle={styles.scrollContent}>
           <View style={styles.topBar}>
-            <View>
+            <View style={{ flex: 1, paddingRight: 8 }}>
               <Text style={styles.headerTitle}>FreshMart Supermarket</Text>
               <Text style={styles.headerSub}>
-                B2B Account • Credit Balance: Rs. 185,000
+                {authMode} •{" "}
+                {isCatalogLive ? "Live Supabase Catalog" : "Prototype Catalog"}{" "}
+                • Credit: Rs. 185,000
               </Text>
             </View>
             <TouchableOpacity
@@ -394,7 +616,8 @@ export default function WholesaleApp() {
             ) : (
               <>
                 {cartEntries.map(([id, qty]) => {
-                  const p = CATALOG.find((prod) => prod.id === id)!;
+                  const p = activeCatalog.find((prod) => prod.id === id);
+                  if (!p) return null;
                   return (
                     <View key={id} style={styles.cartLine}>
                       <Text style={styles.cartItemText}>
@@ -465,10 +688,10 @@ export default function WholesaleApp() {
     <SafeAreaView style={styles.appContainer}>
       <ScrollView contentContainerStyle={styles.scrollContent}>
         <View style={styles.topBar}>
-          <View>
+          <View style={{ flex: 1, paddingRight: 8 }}>
             <Text style={styles.headerTitle}>Driver Route — Van #04</Text>
             <Text style={styles.headerSub}>
-              Assigned Store Stops • Offline Sync Ready
+              {authMode} • Assigned Store Stops • Offline Sync Ready
             </Text>
           </View>
           <TouchableOpacity
@@ -631,6 +854,17 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
   primaryBtnText: { color: "#FFFFFF", fontSize: 15, fontWeight: "700" },
+  demoLinkBtn: {
+    marginTop: 12,
+    paddingVertical: 6,
+    alignItems: "center",
+  },
+  demoLinkText: {
+    color: "#475569",
+    fontSize: 12,
+    fontWeight: "600",
+    textDecorationLine: "underline",
+  },
   appContainer: { flex: 1, backgroundColor: "#F1F5F9" },
   scrollContent: {
     paddingTop: 72,
